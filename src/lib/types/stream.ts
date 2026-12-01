@@ -703,8 +703,12 @@ export type StreamOptions = {
   replayToolSteps?: ToolReplayMode;
 
   /**
-   * Optional callback that runs before each stream step in a multi-step generation.
-   * Only a returned `toolChoice` is honoured (for that step); `activeTools` is
+   * Optional callback that runs before each stream step whose tool list,
+   * before any model middleware runs, is not empty, in a multi-step
+   * generation. The trigger is that pre-middleware list, not the request
+   * finally sent: it still runs when a middleware then removes every tool,
+   * and it does not run for a step whose tools a middleware added. Only a
+   * returned `toolChoice` is honoured (for that step); `activeTools` is
    * accepted but ignored. See GenerateOptions.prepareStep.
    */
   prepareStep?: (options: {
@@ -868,12 +872,29 @@ export type StreamOptions = {
    * @internal Set by NeuroLink SDK — not typically used directly by consumers.
    */
   attachmentPolicy?: AttachmentPolicy;
+  /**
+   * Set to `"generate"` when generate() is answered through the stream engine
+   * (the runCore collect path), so providers that run one engine for both can
+   * keep generate()'s request wire and per-step budget.
+   *
+   * @internal Set by NeuroLink SDK — not typically used directly by consumers.
+   */
+  stepWire?: "generate";
   /** BZ-1341: Override fallback provider name (takes precedence over env/model config). */
   fallbackProvider?: string;
   /** BZ-1341: Override fallback model name (takes precedence over env/model config). */
   fallbackModel?: string;
 
-  /** Callback invoked when streaming completes successfully. */
+  /**
+   * Callback invoked when a step of the stream finishes successfully.
+   *
+   * OpenAI-compatible (Chat Completions) providers run a tool turn as
+   * several model steps and call this once per step, with that step's text,
+   * usage and finish reason, after the step's `onChunk` callbacks. A step
+   * that ends in tool calls can therefore report `onFinish` before a later
+   * step fails and reports `onError`. Other providers call it once, when the
+   * whole stream completes.
+   */
   onFinish?: OnFinishCallback;
 
   /** Callback invoked when streaming encounters an error. */
@@ -1093,6 +1114,10 @@ export type StreamResult = {
     structuredDataUsage?: {
       inputTokens: number;
       outputTokens: number;
+      /** Cached prompt tokens the re-ask read, apart from `inputTokens`. */
+      cacheReadTokens?: number;
+      /** Reasoning tokens, a part of `outputTokens`. */
+      reasoningTokens?: number;
     };
     // Thought/reasoning metadata
     thoughtSignature?: string;

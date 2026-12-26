@@ -3189,6 +3189,148 @@ async function testSdkRegistrationBeforeInitialize(): Promise<boolean | null> {
   return failures.length === 0;
 }
 
+/** `:name` and `*` in `paths` stand for one segment on every adapter. */
+async function testPatternsInPaths(): Promise<boolean | null> {
+  logSection("Testing patterns in the paths of middleware");
+  const mod = await getServerModule();
+  if (!mod) {
+    return skipTest("Patterns in paths", getServerModuleError());
+  }
+  const server = mod as unknown as typeof import("../dist/server/index.js");
+  const { NeuroLink } = await import("../dist/index.js");
+  const failures: string[] = [];
+
+  for (const framework of SERVE_FRAMEWORKS) {
+    const adapter = await server.createServer(new NeuroLink(), {
+      framework,
+      config: {
+        port: 0,
+        host: "127.0.0.1",
+        rateLimit: { enabled: false },
+        logging: { enabled: false },
+      },
+    });
+    const ran: string[] = [];
+    // The two that take a route like `/plans/:id?`.
+    const optional = framework === "fastify" || framework === "hono";
+    // Express has no plain `*`; only Hono takes a constraint like this one.
+    const entries = [
+      "/users/:id",
+      "/files",
+      ...(framework === "express" ? [] : ["/teams/*/members"]),
+      ...(framework === "hono" ? ["/orders/:id{[0-9]+}"] : []),
+      ...(optional ? ["/plans/:id"] : []),
+    ];
+    for (const entry of entries) {
+      adapter.registerMiddleware({
+        name: entry,
+        paths: [entry],
+        excludePaths: ["/users/public"],
+        handler: async (_ctx, next) => {
+          ran.push(entry);
+          return next();
+        },
+      });
+    }
+    for (const path of [
+      "/users",
+      "/users/:id",
+      "/users/:id/posts",
+      "/files/:name",
+      "/filesystem",
+      "/teams/:id/members",
+      "/teams/:id/owners",
+      "/orders/:id",
+      ...(optional ? ["/plans/:id?"] : []),
+    ]) {
+      adapter.registerRoute({
+        method: "GET",
+        path,
+        description: path,
+        handler: async () => ({}),
+      });
+    }
+    try {
+      await adapter.initialize();
+      const boundary = listenerBoundary();
+      await adapter.start();
+      const port = await nativeListenerPort(
+        adapter,
+        boundary,
+        TEST_CONFIG.timeout,
+      );
+      const expected: Record<string, string> = {
+        "/users": "",
+        "/users/7": "/users/:id",
+        "/users/public": "",
+        // Hono matches a pattern to its end, the others as a prefix.
+        "/users/7/posts": framework === "hono" ? "" : "/users/:id",
+        "/files/a": "/files",
+        "/filesystem": "",
+        "/teams/7/members": framework === "express" ? "" : "/teams/*/members",
+        "/teams/7/owners": "",
+        "/orders/7": framework === "hono" ? "/orders/:id{[0-9]+}" : "",
+        "/orders/new": "",
+        ...(optional ? { "/plans": "", "/plans/7": "/plans/:id" } : {}),
+      };
+      for (const [path, entry] of Object.entries(expected)) {
+        ran.length = 0;
+        const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        await response.text();
+        if (response.status !== 200 || ran.join() !== entry) {
+          failures.push(
+            `${framework}: ${path} answered ${response.status}, ran "${ran}"`,
+          );
+        }
+      }
+    } catch (error) {
+      failures.push(
+        `${framework}: ${error instanceof Error ? error.name : "error"}`,
+      );
+    } finally {
+      await adapter.stop();
+    }
+  }
+  for (const failure of failures) {
+    log(`  ${failure}`, "red");
+  }
+  logTest("Patterns in paths", failures.length === 0 ? "PASS" : "FAIL");
+  return failures.length === 0;
+}
+
+/** `publicRoutes` of the auth middleware names the routes without a token. */
+async function testPublicRoutes(): Promise<boolean | null> {
+  logSection("Testing publicRoutes of the auth middleware");
+  const { AuthProviderRegistry, createAuthProviderMiddleware } =
+    await import("../dist/index.js");
+  await AuthProviderRegistry.registerAllProviders();
+  const check = await createAuthProviderMiddleware({
+    provider: "jwt",
+    providerConfig: { type: "jwt", secret: "made-up-test-secret-0123456789ab" },
+    publicRoutes: ["/open/*", "/items/:id"],
+  });
+  const failures: string[] = [];
+  for (const [path, open] of Object.entries({
+    "/open/a": true,
+    "/open/a?x=1": true,
+    "/items/7": true,
+    "/items": false,
+    "/other": false,
+  })) {
+    const { proceed } = await check({ method: "GET", path, headers: {} });
+    if (proceed !== open) {
+      failures.push(`${path} ${proceed ? "passed" : "asked for a token"}`);
+    }
+  }
+  for (const failure of failures) {
+    log(`  ${failure}`, "red");
+  }
+  logTest("Public routes", failures.length === 0 ? "PASS" : "FAIL");
+  return failures.length === 0;
+}
+
 /** A route group's middleware covers its prefix and everything under it, at a segment boundary. */
 async function testRouteGroupMiddlewareScope(): Promise<boolean | null> {
   logSection("Testing route-group middleware covers the group's routes");
@@ -3494,6 +3636,14 @@ async function runAllTests(): Promise<void> {
     {
       name: "SDK Registration Before Initialize",
       fn: testSdkRegistrationBeforeInitialize,
+    },
+    {
+      name: "patterns in the paths of middleware",
+      fn: testPatternsInPaths,
+    },
+    {
+      name: "publicRoutes of the auth middleware",
+      fn: testPublicRoutes,
     },
     {
       name: "Route-Group Middleware Scope",
